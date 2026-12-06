@@ -179,6 +179,10 @@ class Camera(Device):
 
     async def start_livestream(self, is_restart=False) -> bool:
         """Process start p2p livestream call"""
+        if is_restart is False and self.stream_status == StreamStatus.STREAMING and self.stream_session is not None:
+            # already streaming to go2rtc; a new relay would join the video in the middle (no key frame)
+            _LOGGER.debug("start_livestream - already streaming")
+            return True
         self._end_stream_session()
         if is_restart is False:
             self.stream_restarts = 0
