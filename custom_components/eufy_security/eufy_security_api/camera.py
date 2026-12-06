@@ -128,18 +128,16 @@ class Camera(Device):
             if stream_type == StreamProvider.P2P:
                 event = self.p2p_started_event
                 event.clear()
-                if await self.api.start_livestream(self.product_type, self.serial_no) is False:
-                    self.stream_status = StreamStatus.IDLE
-                    return False
+                started = await self.api.start_livestream(self.product_type, self.serial_no)
             else:
                 event = self.rtsp_started_event
                 event.clear()
-                if await self.api.start_rtsp_livestream(self.product_type, self.serial_no) is False:
-                    self.stream_status = StreamStatus.IDLE
-                    return False
+                started = await self.api.start_rtsp_livestream(self.product_type, self.serial_no)
         except FailedCommandException as ex:
             self.stream_debug = f"error - command was failed - {ex.error_code}"
             _LOGGER.debug(f"_initiate_start_stream - {self.stream_debug}")
+            started = False
+        if started is False:
             self.stream_status = StreamStatus.IDLE
             return False
 
