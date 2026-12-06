@@ -10,12 +10,15 @@ import traceback
 
 from .const import MessageField, STREAM_TIMEOUT_SECONDS, STREAM_SLEEP_SECONDS, GO2RTC_RTSP_PORT
 from .event import Event
-from .exceptions import CameraRTSPStreamNotEnabled, CameraRTSPStreamNotSupported
-from .p2p_streamer import P2PStreamer
+from .exceptions import CameraRTSPStreamNotEnabled, CameraRTSPStreamNotSupported, FailedCommandException
+from .p2p_streamer import P2PStreamer, P2PStreamSession
 from .product import Device
 from .util import wait_for_value
 
 _LOGGER: logging.Logger = logging.getLogger(__package__)
+
+# Restarts of the go2rtc relay in a row before the livestream is given up
+MAX_STREAM_RESTARTS = 3
 
 
 class StreamStatus(Enum):
@@ -60,7 +63,8 @@ class Camera(Device):
         self.image_last_updated = None
 
         self.stream_future = None
-        self.stream_checker = None
+        self.stream_session: P2PStreamSession | None = None
+        self.stream_restarts = 0
 
         self.p2p_streamer = P2PStreamer(self)
 
@@ -87,6 +91,8 @@ class Camera(Device):
     async def _handle_livestream_stopped(self, event: Event):
         # automatically find this function for respective event
         _LOGGER.debug(f"_handle_livestream_stopped - {event}")
+        if self.stream_provider == StreamProvider.P2P:
+            self._end_stream_session()
         self.stream_status = StreamStatus.IDLE
         self.video_queue = deque()
         self.audio_queue = deque()
@@ -99,7 +105,10 @@ class Camera(Device):
     async def _handle_rtsp_livestream_stopped(self, event: Event):
         # automatically find this function for respective event
         _LOGGER.debug(f"_handle_rtsp_livestream_stopped - {event}")
-        self.stream_status = StreamStatus.IDLE
+        # The station also sends this for P2P livestreams (station wide livestream count), so it must
+        # not end a P2P livestream; "livestream stopped" does that.
+        if self.stream_provider == StreamProvider.RTSP:
+            self.stream_status = StreamStatus.IDLE
 
     async def _handle_livestream_video_data_received(self, event: Event):
         #_LOGGER.debug(f"_handle_rtsp_livestream_stopped - {event}")
@@ -115,16 +124,24 @@ class Camera(Device):
         self.stream_debug = "info - send command to add-on"
         _LOGGER.debug(f"_initiate_start_stream - {self.stream_debug} - {stream_type}")
         event = None
-        if stream_type == StreamProvider.P2P:
-            event = self.p2p_started_event
-            event.clear()
-            if await self.api.start_livestream(self.product_type, self.serial_no) is False:
-                return False
-        else:
-            event = self.rtsp_started_event
-            event.clear()
-            if await self.api.start_rtsp_livestream(self.product_type, self.serial_no) is False:
-                return False
+        try:
+            if stream_type == StreamProvider.P2P:
+                event = self.p2p_started_event
+                event.clear()
+                if await self.api.start_livestream(self.product_type, self.serial_no) is False:
+                    self.stream_status = StreamStatus.IDLE
+                    return False
+            else:
+                event = self.rtsp_started_event
+                event.clear()
+                if await self.api.start_rtsp_livestream(self.product_type, self.serial_no) is False:
+                    self.stream_status = StreamStatus.IDLE
+                    return False
+        except FailedCommandException as ex:
+            self.stream_debug = f"error - command was failed - {ex.error_code}"
+            _LOGGER.debug(f"_initiate_start_stream - {self.stream_debug}")
+            self.stream_status = StreamStatus.IDLE
+            return False
 
         try:
             await asyncio.wait_for(event.wait(), STREAM_TIMEOUT_SECONDS)
@@ -134,38 +151,57 @@ class Camera(Device):
         except asyncio.TimeoutError:
             self.stream_debug = f"error - command was failed - {event}"
             _LOGGER.debug(f"_initiate_start_stream - {self.stream_debug}")
+            self.stream_status = StreamStatus.IDLE
             return False
 
-    async def _check_live_stream(self):
-        while self.p2p_streamer.retry is None:
-            await asyncio.sleep(0.5)
+    def _end_stream_session(self) -> None:
+        """End the go2rtc relay of the current livestream, if any."""
+        if self.stream_session is not None:
+            self.stream_session.stop()
+            self.stream_session = None
 
-        _LOGGER.debug(f"async_restart_livestream - start - {self.p2p_streamer.retry}")
-        if self.stream_status != StreamStatus.IDLE:
+    async def _relay_stream(self, session: P2PStreamSession) -> None:
+        """Relay one livestream session to go2rtc and handle its end."""
+        retry = await self.p2p_streamer.start(session)
+        if session is not self.stream_session:
+            # stopped or replaced by a newer livestream: nothing to do for this old session
+            _LOGGER.debug(f"_relay_stream - old session ended - retry {retry}")
+            return
+
+        # the relay ended by itself (no video for a while or go2rtc error)
+        _LOGGER.debug(f"_relay_stream - relay ended - retry {retry} - restarts {self.stream_restarts}")
+        if retry is True and self.stream_restarts < MAX_STREAM_RESTARTS:
+            self.stream_restarts = self.stream_restarts + 1
             await self.stop_livestream(is_internal=True)
+            await self.start_livestream(is_restart=True)
+        else:
+            await self.stop_livestream()
 
-        if self.p2p_streamer.retry is True:
-            _LOGGER.debug(f"async_restart_livestream - start live stream start - {self.p2p_streamer.retry}")
-            await self.start_livestream()
-            _LOGGER.debug(f"async_restart_livestream - start live stream end - {self.p2p_streamer.retry}")
-
-    async def start_livestream(self) -> bool:
+    async def start_livestream(self, is_restart=False) -> bool:
         """Process start p2p livestream call"""
+        self._end_stream_session()
+        if is_restart is False:
+            self.stream_restarts = 0
         if await self._initiate_start_stream(StreamProvider.P2P) is False:
             return False
-        self.stream_future = asyncio.create_task(self.p2p_streamer.start())
-        self.stream_checker = asyncio.create_task(self._check_live_stream())
+        session = P2PStreamSession(self.video_queue)
+        self.stream_session = session
+        self.stream_future = asyncio.create_task(self._relay_stream(session))
         self.stream_status = StreamStatus.STREAMING
         return True
 
     async def stop_livestream(self, is_internal=False):
         """Process stop p2p livestream call"""
-        if is_internal is True:
-            # called from another function, so respect retry value
-            pass
-        else:
-            self.p2p_streamer.retry = False
-        await self.api.stop_livestream(self.product_type, self.serial_no)
+        _LOGGER.debug(f"stop_livestream - internal {is_internal}")
+        self._end_stream_session()
+        try:
+            await self.api.stop_livestream(self.product_type, self.serial_no)
+        except FailedCommandException as ex:
+            if ex.error_code != "device_livestream_not_running":
+                raise
+            # already stopped: the wanted state is reached
+            _LOGGER.debug("stop_livestream - livestream was not running")
+        self.stream_status = StreamStatus.IDLE
 
     async def start_rtsp_livestream(self) -> bool:
         """Process start rtsp livestream call"""
