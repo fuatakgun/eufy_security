@@ -326,12 +326,16 @@ class ApiClient:
         _LOGGER.debug("on_open - executed")
 
     def _on_close(self, future="") -> None:
-        _LOGGER.debug(f"on_close - executed - {future} = {future.exception()}")
+        if isinstance(future, asyncio.Future) and future.cancelled():
+            _LOGGER.debug("on_close - executed - task cancelled")
+            return
+        exception = future.exception() if isinstance(future, asyncio.Future) else None
+        _LOGGER.debug(f"on_close - executed - {future} = {exception}")
         if self._on_error_callback is not None:
             self._on_error_callback(future)
-        if future.exception() is not None:
-            _LOGGER.debug(f"on_close - executed - {future.exception()}")
-            raise future.exception()
+        if exception is not None:
+            _LOGGER.debug(f"on_close - executed - {exception}")
+            raise exception
 
     async def _on_error(self, error: str) -> None:
         _LOGGER.error(f"on_error - {error}")
