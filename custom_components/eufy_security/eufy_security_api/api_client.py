@@ -327,6 +327,10 @@ class ApiClient:
 
     def _on_close(self, future="") -> None:
         _LOGGER.debug(f"on_close - executed - {future} = {future.exception()}")
+        # Pending requests would otherwise wait forever and leave setup stuck in setup_in_progress.
+        for pending in list(self._result_futures.values()):
+            if not pending.done():
+                pending.set_exception(WebSocketConnectionException("Connection to add-on was broken. please reload the integration!"))
         if self._on_error_callback is not None:
             self._on_error_callback(future)
         if future.exception() is not None:
